@@ -3,8 +3,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Entrada de material</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="theme-color" content="#0b4a8f">
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&family=Barlow+Condensed:wght@700&display=swap" rel="stylesheet">
 <style>
@@ -42,7 +42,7 @@ li button{width:auto;font-size:1rem;padding:6px 12px;margin-top:6px;background:n
 <input id="busca" placeholder="Buscar UZ, item ou local">
 <button id="exp" type="button">Exportar para Excel</button>
 <ul id="lista"></ul>
-</main><script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+</main><script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="config.js"></script>
 <script>
@@ -66,63 +66,159 @@ function draw(){
     li.append(b,s,x);ul.append(li);
   });
 }
-async function reduz(file){
-  const img=await createImageBitmap(file),k=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');
-  c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);
-  return new Promise(r=>c.toBlob(r,'image/jpeg',.85));
+// Leitura da etiqueta no próprio aparelho (OCR)
+let ocr=null,fila=Promise.resolve();
+function motor(){
+  if(!ocr)ocr=Tesseract.createWorker('eng').catch(e=>{ocr=null;throw e});
+  return ocr;
 }
+// um pedido por vez: whitelist e modo são do mesmo leitor
+function texto(img,modo,letras){
+  const p=fila.then(async()=>{const w=await motor();await w.setParameters({tessedit_pageseg_mode:modo,tessedit_char_whitelist:letras});return(await w.recognize(img)).data.text.toUpperCase()});
+  fila=p.catch(()=>{});return p;
+}
+// recorte em tons de cinza, com borda branca; inv = inverte (letra branca em fundo preto)
+function recorte(src,x,y,w,h,larg,inv){
+  x=Math.max(0,x);y=Math.max(0,y);w=Math.min(src.width-x,w);h=Math.min(src.height-y,h);
+  const k=larg/w,c=document.createElement('canvas');c.width=larg+40;c.height=Math.round(h*k)+40;
+  const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(src,x,y,w,h,20,20,larg,c.height-40);
+  const d=g.getImageData(20,20,larg,c.height-40),p=d.data;
+  const hist=new Array(256).fill(0);
+  for(let i=0;i<p.length;i+=4){const v=Math.round(.3*p[i]+.59*p[i+1]+.11*p[i+2]);p[i]=v;hist[v]++}
+  const corte=q=>{let soma=0,v=0;while(v<255&&(soma+=hist[v])<q*p.length/4)v++;return v};
+  const preto=corte(.02),esc=255/Math.max(40,corte(.95)-preto);
+  for(let i=0;i<p.length;i+=4){let v=Math.max(0,Math.min(255,(p[i]-preto)*esc));if(inv)v=255-v;p[i]=p[i+1]=p[i+2]=v}
+  g.putImageData(d,20,20);return c;
+}
+// procura as faixas pretas largas (onde fica o código do item)
+function faixas(src){
+  const W=400,k=W/src.width,H=Math.round(src.height*k),c=document.createElement('canvas');c.width=W;c.height=H;
+  const g=c.getContext('2d');g.drawImage(src,0,0,W,H);
+  const p=g.getImageData(0,0,W,H).data,cinza=new Uint8Array(W*H),achadas=[];
+  for(let i=0;i<W*H;i++)cinza[i]=.3*p[i*4]+.59*p[i*4+1]+.11*p[i*4+2];
+  for(const lim of[70,100,130]){
+    const visto=new Uint8Array(W*H);
+    for(let i=0;i<W*H;i++){
+      if(visto[i]||cinza[i]>lim)continue;
+      let x0=W,x1=0,y0=H,y1=0,n=0;const pilha=[i];visto[i]=1;
+      while(pilha.length){
+        const j=pilha.pop(),x=j%W,y=j/W|0;n++;
+        if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+        for(const v of[x>0?j-1:-1,x<W-1?j+1:-1,j-W,j+W])if(v>=0&&v<W*H&&!visto[v]&&cinza[v]<=lim){visto[v]=1;pilha.push(v)}
+      }
+      const w=x1-x0+1,h=y1-y0+1;
+      if(w>W*.3&&w/h>3.5&&w/h<14&&n/(w*h)>.35&&n/(w*h)<.9)achadas.push({x:x0/k,y:y0/k,w:w/k,h:h/k,a:w*h});
+    }
+  }
+  return achadas.sort((a,b)=>b.a-a.a).slice(0,3);
+}
+// o U e o V são fixos: o que vale são os dígitos (o leitor às vezes troca V por 0)
+const acharItem=t=>{const m=t.replace(/[ \t]/g,'').match(/(\d{4})\.(\d{4})\.?[V0-9](\d{3})(?!\d)/);return m?`U${m[1]}.${m[2]}.V${m[3]}`:''};
+// aparas da faixa: [esquerda (tira o logo), cima/baixo, largura, contraste]
+const TENTATIVAS=[[0,.08,800,0],[.13,0,800,150],[0,0,600,150],[.16,.08,800,110],[.1,0,1000,150],[0,.08,600,110],[.13,.08,1000,110],[.16,0,800,0]];
+function contraste(c,lim){
+  const g=c.getContext('2d'),d=g.getImageData(0,0,c.width,c.height),p=d.data;
+  for(let i=0;i<p.length;i+=4)p[i]=p[i+1]=p[i+2]=p[i]>255-lim?255:0;
+  g.putImageData(d,0,0);return c;
+}
+const acharUz=t=>{for(const l of t.split('\n')){const m=l.replace(/[ \t]/g,'').match(/000\d{8}/);if(m)return m[0]}return''};
+async function lerLocal(img,vivo){
+  let item='',uz='',faixa=null;
+  // item: também exige duas leituras iguais
+  const lidos={};
+  const votaItem=t=>{const v=acharItem(t);if(!v)return false;lidos[v]=(lidos[v]||0)+1;if(lidos[v]<2)return false;item=v;return true};
+  for(const f of faixas(img).slice(0,vivo?1:3)){
+    for(const[e,m,larg,lim]of TENTATIVAS){
+      const c=recorte(img,f.x+f.w*e,f.y+f.h*m,f.w*(1-e),f.h*(1-2*m),larg,true);
+      if(votaItem(await texto(lim?contraste(c,lim):c,'7','UV0123456789.')))break;
+    }
+    if(Object.keys(lidos).length){faixa=f;break}
+  }
+  // UZ: só aceita quando duas leituras em tamanhos diferentes concordam
+  const votos={};
+  const vota=t=>{const v=acharUz(t);if(!v)return false;votos[v]=(votos[v]||0)+1;if(votos[v]<2)return false;uz=v;return true};
+  if(faixa){
+    const{x,y,w,h}=faixa;
+    for(const larg of[900,700,1200,550,1000]){if(vota(await texto(recorte(img,x,y-h*1.6,w,h*1.55,larg),'6','0123456789')))break}
+  }else{
+    for(const larg of[1400,1000,1800]){
+      const t=await texto(recorte(img,0,0,img.width,img.height,larg),'11','');
+      if(!item)votaItem(t);if(!uz)vota(t);if(uz&&item)break;
+    }
+  }
+  return{uz,item};
+}
+function gira(src,graus){
+  const c=document.createElement('canvas');c.width=src.width;c.height=src.height;
+  const g=c.getContext('2d');g.fillStyle='#888';g.fillRect(0,0,c.width,c.height);
+  g.translate(c.width/2,c.height/2);g.rotate(graus*Math.PI/180);g.drawImage(src,-c.width/2,-c.height/2);return c;
+}
+// se faltar algo, tenta de novo endireitando a foto
+async function lerFoto(img){
+  const r={uz:'',item:''};
+  for(const graus of[0,-3,3,-6,6]){
+    const x=await lerLocal(graus?gira(img,graus):img);
+    r.uz=r.uz||x.uz;r.item=r.item||x.item;
+    if(r.uz&&r.item)break;
+  }
+  return r;
+}
+async function reduz(fonte,max){
+  const img=await createImageBitmap(fonte),k=Math.min(1,max/Math.max(img.width,img.height)),c=document.createElement('canvas');
+  c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+  return c;
+}
+// reserva: leitura pelo Supabase, se estiver configurado
+async function lerServidor(c){
+  const{data,error}=await sb.functions.invoke('ler-etiqueta',{body:{imagem:c.toDataURL('image/jpeg',.85).split(',')[1]}});
+  if(error)throw error;
+  return{uz:String(data.uz||'').replace(/\D/g,''),item:String(data.item||'').toUpperCase()};
+}
+function preenche(r){if(r.uz)$('uz').value=r.uz;if(r.item)$('item').value=r.item}
+function pronta(){say('Confira a UZ e o item, depois informe a quantidade.');$('qtd').focus()}
 async function ler(fonte){
-  if(!sb)return say('Leitura por foto exige o Supabase configurado. Digite a UZ e o item.');
-  const n=++vez;say('Lendo a etiqueta…');$('ok').disabled=true;
+  const n=++vez;say('Lendo a etiqueta… (a primeira vez demora mais)');$('ok').disabled=true;
+  let r={uz:'',item:''},falhou=false;
   try{
-    const blob=await reduz(fonte);
-    const b64=await new Promise((ok,no)=>{const f=new FileReader();f.onload=()=>ok(f.result.split(',')[1]);f.onerror=no;f.readAsDataURL(blob)});
-    const{data:r,error}=await sb.functions.invoke('ler-etiqueta',{body:{imagem:b64}});
-    if(error)throw error;
-    if(n!==vez)return;
-    const uz=String(r.uz||'').replace(/\D/g,''),it=String(r.item||'').toUpperCase();
-    if(uz)$('uz').value=uz;if(it)$('item').value=it;if(r.desc)$('desc').value=r.desc;
-    if($('uz').value&&$('item').value){say('Confira a UZ e o item, depois informe a quantidade.');$('qtd').focus()}
-    else say('Não li tudo. Complete à mão ou leia de novo.');
-  }catch(e){if(n===vez)say('Falha na leitura. Tente de novo ou digite.')}
-  if(n===vez)$('ok').disabled=false;
+    const img=await reduz(fonte,2600);
+    try{r=await lerFoto(img)}catch(e){falhou=true}
+    if((!r.uz||!r.item)&&sb&&n===vez){
+      try{const s=await lerServidor(await reduz(img,1600));r={uz:r.uz||s.uz,item:r.item||s.item};falhou=false}catch(e){}
+    }
+  }catch(e){falhou=true}
+  if(n!==vez)return;
+  preenche(r);
+  if(r.uz&&r.item)pronta();
+  else say(falhou?'O leitor não carregou. Verifique a internet e tente de novo, ou digite.':'Não li tudo. Chegue mais perto, sem dedo sobre os números, ou complete à mão.');
+  $('ok').disabled=false;
 }
 const limpa=()=>{['uz','item','desc','qtd'].forEach(i=>$(i).value='');dup='';vez++;$('ok').disabled=false};
 $('cam').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f){parar();limpa();ler(f)}};
-let stream=null,leitor=null,timer=0,sessao=0;
+let stream=null,sessao=0;
 function parar(){
-  sessao++;clearTimeout(timer);if(leitor)leitor.reset();leitor=null;
+  sessao++;
   if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
   $('v').hidden=true;$('vivo').textContent='Ler com a câmera';
 }
 $('vivo').onclick=async()=>{
   if(stream){parar();return say('')}
-  const n=++sessao;
+  const n=++sessao,v=$('v');
   try{
-    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920}}});
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}}});
     if(n!==sessao||stream){s.getTracks().forEach(t=>t.stop());return}
-    stream=s;
-  }catch(e){return say('Câmera ao vivo indisponível aqui. Abra no navegador (Chrome) ou use Fotografar etiqueta.')}
-  limpa();const v=$('v');v.hidden=false;$('vivo').textContent='Parar câmera';
-  say('Aponte para a etiqueta inteira e segure firme.');
-  const auto=async()=>{
-    if(n!==sessao)return;
-    if(!v.videoWidth){timer=setTimeout(auto,500);return}
+    stream=s;limpa();v.srcObject=s;v.hidden=false;$('vivo').textContent='Parar câmera';await v.play();
+  }catch(e){parar();return say('Câmera ao vivo indisponível aqui. Abra no navegador (Chrome) ou use Fotografar etiqueta.')}
+  say('Aponte para a etiqueta e segure firme. A leitura é automática.');
+  // lê quadro após quadro até achar os dois códigos
+  let q=0;
+  while(n===sessao){
+    await new Promise(ok=>setTimeout(ok,600));
+    if(n!==sessao||!v.videoWidth)continue;
     const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;c.getContext('2d').drawImage(v,0,0);
-    parar();ler(c);
-  };
-  timer=setTimeout(auto,3500);
-  try{
-    if(window.ZXing){
-      leitor=new ZXing.BrowserMultiFormatReader();
-      leitor.decodeFromStream(stream,v,res=>{
-        if(!res||n!==sessao)return;
-        const t=res.getText().toUpperCase(),uz=t.match(/000\d{8}/),it=t.match(/U\d{4}\.\d{4}\.V\d{3}/);
-        if(uz)$('uz').value=uz[0];
-        if(uz&&it){$('item').value=it[0];parar();say('Lido. Informe a quantidade.');$('qtd').focus()}
-      }).catch(()=>{});
-    }else{v.srcObject=stream;await v.play()}
-  }catch(e){}
+    let r;try{r=await lerLocal([c,gira(c,-4),c,gira(c,4)][q++%4],true)}catch(e){parar();return say('O leitor não carregou. Verifique a internet ou digite.')}
+    if(n!==sessao)return;
+    if(r.uz&&r.item){parar();preenche(r);pronta()}
+  }
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&stream)parar()});
 $('f').onsubmit=async e=>{
