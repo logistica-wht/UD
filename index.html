@@ -25,7 +25,7 @@ li{list-style:none;background:var(--card);border-left:6px solid var(--y);padding
 ul{padding:0}li small{display:block;color:var(--mu)}
 li button{width:auto;font-size:1rem;padding:6px 12px;margin-top:6px;background:none;color:var(--tx);border:1px solid var(--ln)}
 [hidden]{display:none!important}</style></head><body><main>
-<h1>Entrada de material</h1>
+<h1>Entrada de material <small style="font-size:.9rem">v4</small></h1>
 <p id="msg" role="status"></p>
 <button type="button" class="foto" id="vivo">Ler com a câmera</button>
 <video id="v" playsinline muted hidden style="width:100%;max-height:55vh;object-fit:cover;margin-top:10px;border:4px solid var(--y);border-radius:6px"></video>
@@ -149,15 +149,20 @@ async function lerLocal(img,vivo){
   return{uz,item};
 }
 function gira(src,graus){
-  const c=document.createElement('canvas');c.width=src.width;c.height=src.height;
+  const deitada=Math.abs(graus%180)>45&&Math.abs(graus%180)<135;
+  const c=document.createElement('canvas');c.width=deitada?src.height:src.width;c.height=deitada?src.width:src.height;
   const g=c.getContext('2d');g.fillStyle='#888';g.fillRect(0,0,c.width,c.height);
-  g.translate(c.width/2,c.height/2);g.rotate(graus*Math.PI/180);g.drawImage(src,-c.width/2,-c.height/2);return c;
+  g.translate(c.width/2,c.height/2);g.rotate(graus*Math.PI/180);g.drawImage(src,-src.width/2,-src.height/2);return c;
 }
-// se faltar algo, tenta de novo endireitando a foto
-async function lerFoto(img){
+// se faltar algo, tenta endireitar: inclinada, deitada ou de cabeça para baixo
+const ANGULOS=[0,-4,4,-9,9,90,270,180,-13,13,86,94,266,274];
+async function lerFoto(img,segue){
   const r={uz:'',item:''};
-  for(const graus of[0,-3,3,-6,6]){
-    const x=await lerLocal(graus?gira(img,graus):img);
+  for(const graus of ANGULOS){
+    if(!segue())break;
+    const g=graus?gira(img,graus):img;
+    if(graus&&!faixas(g).length)continue;
+    const x=await lerLocal(g,graus!==0);
     r.uz=r.uz||x.uz;r.item=r.item||x.item;
     if(r.uz&&r.item)break;
   }
@@ -181,7 +186,7 @@ async function ler(fonte){
   let r={uz:'',item:''},falhou=false;
   try{
     const img=await reduz(fonte,2600);
-    try{r=await lerFoto(img)}catch(e){falhou=true}
+    try{r=await lerFoto(img,()=>n===vez)}catch(e){falhou=true}
     if((!r.uz||!r.item)&&sb&&n===vez){
       try{const s=await lerServidor(await reduz(img,1600));r={uz:r.uz||s.uz,item:r.item||s.item};falhou=false}catch(e){}
     }
@@ -210,14 +215,22 @@ $('vivo').onclick=async()=>{
   }catch(e){parar();return say('Câmera ao vivo indisponível aqui. Abra no navegador (Chrome) ou use Fotografar etiqueta.')}
   say('Aponte para a etiqueta e segure firme. A leitura é automática.');
   // lê quadro após quadro até achar os dois códigos
-  let q=0;
+  let q=0,idade=0,uz='',item='';
   while(n===sessao){
-    await new Promise(ok=>setTimeout(ok,600));
+    await new Promise(ok=>setTimeout(ok,400));
     if(n!==sessao||!v.videoWidth)continue;
     const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;c.getContext('2d').drawImage(v,0,0);
-    let r;try{r=await lerLocal([c,gira(c,-4),c,gira(c,4)][q++%4],true)}catch(e){parar();return say('O leitor não carregou. Verifique a internet ou digite.')}
+    const graus=[0,-5,5,-9,9,0,-13,13,90,270][q++%10],foto=graus?gira(c,graus):c;
+    if(graus&&!faixas(foto).length)continue;
+    let r;try{r=await lerLocal(foto,true)}catch(e){parar();return say('O leitor não carregou. Verifique a internet ou digite.')}
     if(n!==sessao)return;
-    if(r.uz&&r.item){parar();preenche(r);pronta()}
+    // leitura parcial vale por poucos quadros, para não misturar etiquetas
+    if(++idade>8){uz='';item=''}
+    if(r.uz||r.item)idade=0;
+    uz=r.uz||uz;item=r.item||item;
+    preenche({uz,item});
+    if(uz&&item){parar();pronta()}
+    else say(uz?'UZ lida. Falta o item…':item?'Item lido. Falta a UZ…':'Procurando os números… aproxime e segure firme ('+q+')');
   }
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&stream)parar()});
